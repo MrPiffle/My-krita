@@ -1,0 +1,80 @@
+name: Сборка Krita «Чистый холст»
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Освободить место
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache || true
+          docker system prune --all --force || true
+          df -h /
+
+      - name: Исходники Krita и правки
+        run: |
+          ROOT="$HOME/build"
+          git clone https://invent.kde.org/dkazakov/krita-docker-env.git "$ROOT"
+          git clone --depth 1 --branch v6.0.5.1 https://github.com/KDE/krita.git "$ROOT/persistent/krita"
+          python3 patch.py "$ROOT/persistent/krita"
+          cd "$ROOT/persistent/krita"
+          git clone --depth 1 https://invent.kde.org/packaging/krita-deps-management.git
+          git clone --depth 1 https://invent.kde.org/packaging/krita-ci-utilities.git krita-deps-management/ci-utilities
+
+      - name: Зависимости и контейнер
+        run: |
+          cd "$HOME/build"
+          ./bin/bootstrap-krita-deps.sh --android=arm64-v8a
+          ./bin/build_image --android
+          ./bin/run_container
+
+      - name: Сборка APK
+        run: |
+          cd "$HOME/build"
+          cat > persistent/build.sh <<'INNER'
+          set -eo pipefail
+          source /var/lib/ci-files/setup-environment.sh
+          export KDECI_ANDROID_ABI=arm64-v8a ANDROID_ABI=arm64-v8a
+          export KDECI_WORKDIR_PATH=/home/appimage/appimage-workspace
+          export KDECI_SHARED_INSTALL_PATH=$KDECI_WORKDIR_PATH/deps/usr
+          export KRITA_INSTALL_PREFIX=$KDECI_SHARED_INSTALL_PATH
+          SRC=$HOME/persistent/krita
+          export PKG_CONFIG_PATH=$KDECI_SHARED_INSTALL_PATH/lib/pkgconfig:${PKG_CONFIG_PATH:-}
+          # В некоторых наборах зависимостей KDE нет libavfilter: тогда собираем FFmpeg заново.
+          if ! pkg-config --exists libavfilter; then
+            F=$SRC/krita-deps-management/ext_ffmpeg
+            sed -i '/^[[:space:]]*-Davcodec=enabled/a\            -Davfilter=enabled' $F/CMakeLists.txt
+            mkdir -p $KDECI_WORKDIR_PATH/cache/downloads
+            cmake -S $F -B $KDECI_WORKDIR_PATH/ffmpeg -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+              -DEXTERNALS_DOWNLOAD_DIR=$KDECI_WORKDIR_PATH/cache/downloads \
+              -DCMAKE_INSTALL_PREFIX=$KDECI_SHARED_INSTALL_PATH \
+              -DCMAKE_TOOLCHAIN_FILE=$SRC/krita-deps-management/tools/android-toolchain-krita.cmake \
+              -DANDROID_ABI=arm64-v8a -DSUBMAKE_JOBS=3
+            cmake --build $KDECI_WORKDIR_PATH/ffmpeg --target ext_ffmpeg
+          fi
+          mkdir -p $KDECI_WORKDIR_PATH/krita/_build
+          cd $KDECI_WORKDIR_PATH/krita/_build
+          cmake -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=OFF -DBUILD_WITH_QT6=OFF \
+            -DCMAKE_INSTALL_PREFIX=$KDECI_SHARED_INSTALL_PATH \
+            -DCMAKE_TOOLCHAIN_FILE=$SRC/krita-deps-management/tools/android-toolchain-krita.cmake \
+            -DANDROID_ENABLE_STDIO_FORWARDING=ON $SRC
+          make -j3 install
+          cd $SRC
+          python3 build-tools/ci-scripts/build-android-package.py --package-type debug
+          mkdir -p $HOME/persistent/apk
+          find $KDECI_WORKDIR_PATH/krita/_packaging -name '*.apk' -exec cp -v {} $HOME/persistent/apk/ \;
+          INNER
+          docker exec -u appimage "$(head -1 .container_name)" bash -lc 'bash $HOME/persistent/build.sh'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: krita-chisty-holst-v1
+          path: ~/build/persistent/apk/*.apk
+          if-no-files-found: error
