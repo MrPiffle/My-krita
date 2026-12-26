@@ -75,5 +75,81 @@ replace(welcome,
     // configure the News area
     KisConfig cfg(true);""")
 
-print("Все правки применены")
+# 5. Ползунки размера и непрозрачности слева, только в режиме «Только холст».
+replace(ui,
+    "KisView* KisMainWindow::addViewAndNotifyLoadingCompleted(",
+    """#ifdef Q_OS_ANDROID
+static void setupBrushSliders(KisMainWindow *window)
+{
+    if (window->findChild<QToolBar*>("chistyBrushSliders")) return;
 
+    KisViewManager *viewManager = window->viewManager();
+    QAction *canvasOnly = viewManager->actionCollection()->action("view_show_canvas_only");
+    if (!canvasOnly) return;
+
+    QToolBar *bar = new QToolBar(window);
+    bar->setObjectName("chistyBrushSliders");
+    bar->setMovable(false);
+    bar->setFloatable(false);
+
+    auto makeSlider = [bar](const QString &title) {
+        QLabel *label = new QLabel(title, bar);
+        label->setAlignment(Qt::AlignCenter);
+        bar->addWidget(label);
+        QSlider *slider = new QSlider(Qt::Vertical, bar);
+        slider->setRange(0, 1000);
+        slider->setMinimumSize(56, 260);
+        slider->setStyleSheet(
+            "QSlider::groove:vertical { width: 8px; background: #555; border-radius: 4px; }"
+            "QSlider::handle:vertical { height: 28px; margin: 0 -16px; background: #ddd; border-radius: 8px; }");
+        bar->addWidget(slider);
+        return slider;
+    };
+    QSlider *size = makeSlider(QString::fromUtf8("Размер"));
+    QSlider *opacity = makeSlider(QString::fromUtf8("Непрозр."));
+
+    // Шкала размера логарифмическая (1..1000 пикселей): мелкие кисти настраивать точнее.
+    QObject::connect(size, &QSlider::valueChanged, bar, [viewManager](int value) {
+        viewManager->canvasResourceProvider()->setSize(std::pow(1000.0, value / 1000.0));
+    });
+    QObject::connect(opacity, &QSlider::valueChanged, bar, [viewManager](int value) {
+        viewManager->canvasResourceProvider()->setOpacity(value / 1000.0);
+    });
+
+    // Подхватываем изменения от смены кисти, пока палец не на ползунке.
+    QTimer *sync = new QTimer(bar);
+    QObject::connect(sync, &QTimer::timeout, bar, [bar, viewManager, size, opacity]() {
+        if (!bar->isVisible()) return;
+        KisCanvasResourceProvider *provider = viewManager->canvasResourceProvider();
+        if (!size->isSliderDown()) {
+            const QSignalBlocker blocker(size);
+            const double px = qBound(1.0, double(provider->size()), 1000.0);
+            size->setValue(qRound(std::log(px) / std::log(1000.0) * 1000.0));
+        }
+        if (!opacity->isSliderDown()) {
+            const QSignalBlocker blocker(opacity);
+            opacity->setValue(qRound(provider->opacity() * 1000.0));
+        }
+    });
+    sync->start(250);
+
+    window->addToolBar(Qt::LeftToolBarArea, bar);
+    bar->hide();
+    QObject::connect(canvasOnly, &QAction::toggled, bar, [bar](bool on) {
+        QTimer::singleShot(0, bar, [bar, on]() { bar->setVisible(on); });
+    });
+}
+#endif
+
+KisView* KisMainWindow::addViewAndNotifyLoadingCompleted(""")
+
+replace(ui,
+    """        if (canvasOnly && d->widgetStack->currentIndex() != 0) {""",
+    """        setupBrushSliders(this);
+        if (canvasOnly && d->widgetStack->currentIndex() != 0) {""")
+
+for header in ["QToolBar", "QSlider", "QLabel", "QSignalBlocker"]:
+    replace(ui, '#include "KisMainWindow.h"', f'#include "KisMainWindow.h"\n#include <{header}>')
+replace(ui, '#include "KisMainWindow.h"', '#include "KisMainWindow.h"\n#include <cmath>')
+
+print("Все правки применены")
