@@ -67,7 +67,15 @@ jobs:
             -DANDROID_ENABLE_STDIO_FORWARDING=ON $SRC
           make -j3 install
           cd $SRC
-          python3 build-tools/ci-scripts/build-android-package.py --package-type debug
+          # Зеркало Maven Central от Google: основной сервер иногда отвечает 429.
+          sed -i "s|^\( *\)mavenCentral()|\1maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }\n\1mavenCentral()|" packaging/android/apk/build.gradle
+          ok=0
+          for attempt in 1 2 3; do
+            if python3 build-tools/ci-scripts/build-android-package.py --package-type debug; then ok=1; break; fi
+            echo "Попытка $attempt не удалась, ждём 5 минут"
+            sleep 300
+          done
+          test $ok = 1
           mkdir -p $HOME/persistent/apk
           find $KDECI_WORKDIR_PATH/krita/_packaging -name '*.apk' -exec cp -v {} $HOME/persistent/apk/ \;
           INNER
