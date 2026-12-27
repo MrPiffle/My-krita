@@ -83,6 +83,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: krita-chisty-holst-v3
+          name: krita-chisty-holst-v4
           path: ~/build/persistent/apk/*.apk
           if-no-files-found: error
