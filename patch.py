@@ -152,4 +152,210 @@ for header in ["QToolBar", "QSlider", "QLabel", "QSignalBlocker"]:
     replace(ui, '#include "KisMainWindow.h"', f'#include "KisMainWindow.h"\n#include <{header}>')
 replace(ui, '#include "KisMainWindow.h"', '#include "KisMainWindow.h"\n#include <cmath>')
 
+# 6. Своя верхняя полоса в режиме холста вместо стандартных панелей.
+replace(ui,
+    "KisView* KisMainWindow::addViewAndNotifyLoadingCompleted(",
+    r'''#ifdef Q_OS_ANDROID
+static QString chistySmudgePreset() { return QStringLiteral("k) Blender_Basic"); }
+
+static void setupTopBar(KisMainWindow *window)
+{
+    if (window->findChild<QToolBar*>("chistyTopBar")) return;
+
+    KisViewManager *viewManager = window->viewManager();
+    QAction *canvasOnly = viewManager->actionCollection()->action("view_show_canvas_only");
+    if (!canvasOnly) return;
+
+    QToolBar *bar = new QToolBar(window);
+    bar->setObjectName("chistyTopBar");
+    bar->setMovable(false);
+    bar->setFloatable(false);
+    bar->setIconSize(QSize(28, 28));
+    bar->setStyleSheet("QToolButton { min-width: 40px; min-height: 40px; border-radius: 6px; }"
+                       "QToolButton:checked { background: #0a7aff; }"
+                       "QToolButton::menu-indicator { image: none; }");
+
+    auto named = [viewManager](const char *id) {
+        return viewManager->actionCollection()->action(QString::fromLatin1(id));
+    };
+    auto button = [bar](const QString &icon, const QString &title) {
+        QAction *action = bar->addAction(KisIconUtils::loadIcon(icon), title);
+        action->setObjectName(icon);
+        return action;
+    };
+    auto menuButton = [bar, named, button](const QString &icon, const QString &title,
+                                           const QStringList &ids) {
+        QAction *action = button(icon, title);
+        QMenu *menu = new QMenu(bar);
+        for (const QString &id : ids) {
+            QAction *item = named(id.toLatin1().constData());
+            if (item) menu->addAction(item);
+        }
+        action->setMenu(menu);
+        QToolButton *widget = qobject_cast<QToolButton*>(bar->widgetForAction(action));
+        if (widget) widget->setPopupMode(QToolButton::InstantPopup);
+    };
+
+    // Слева: файл и отмена, как было.
+    for (const char *id : {"file_new", "file_open", "file_save", "edit_undo", "edit_redo"}) {
+        if (named(id)) bar->addAction(named(id));
+    }
+    bar->addSeparator();
+
+    menuButton("configure", QString::fromUtf8("Действия"),
+               {"file_save_as", "file_export_file", "canvassize", "imagesize",
+                "mirror_canvas", "view_show_canvas_only"});
+    menuButton("view-filter", QString::fromUtf8("Коррекция"),
+               {"krita_filter_hsvadjustment", "krita_filter_levels", "krita_filter_perchannel",
+                "krita_filter_colorbalance", "krita_filter_blur", "krita_filter_sharpen"});
+    QAction *select = button("tool_outline_selection", QString::fromUtf8("Выделение"));
+    QAction *transform = button("krita_tool_transform", QString::fromUtf8("Трансформация"));
+
+    QWidget *spacer = new QWidget(bar);
+    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    bar->addWidget(spacer);
+
+    QAction *brush = button("krita_tool_freehand", QString::fromUtf8("Кисть"));
+    QAction *smudge = bar->addAction(QString::fromUtf8("Смазать"));
+    QAction *eraser = button("draw-eraser", QString::fromUtf8("Ластик"));
+    QAction *layers = button("paintLayer", QString::fromUtf8("Слои"));
+    QAction *color = bar->addAction(QString::fromUtf8("Цвет"));
+    for (QAction *a : {select, transform, brush, smudge, eraser, layers}) a->setCheckable(true);
+
+    auto tool = [](const char *id) {
+        KoToolManager::instance()->switchToolRequested(QString::fromLatin1(id));
+    };
+    auto preset = [viewManager]() { return viewManager->canvasResourceProvider()->currentPreset(); };
+    auto isSmudge = [preset]() { return preset() && preset()->name() == chistySmudgePreset(); };
+    auto choose = [viewManager](const QString &name) {
+        KisResourceModel model(ResourceType::PaintOpPresets);
+        const QVector<KoResourceSP> found = model.resourcesForName(name);
+        if (!found.isEmpty()) viewManager->paintOpBox()->resourceSelected(found.first());
+    };
+    auto setEraser = [named](bool on) {
+        QAction *erase = named("erase_action");
+        if (erase && erase->isChecked() != on) erase->trigger();
+    };
+    // Кисть, которая была до размазывания.
+    auto leaveSmudge = [bar, isSmudge, choose]() {
+        const QString last = bar->property("lastBrush").toString();
+        if (isSmudge() && !last.isEmpty()) choose(last);
+    };
+
+    QObject::connect(select, &QAction::triggered, bar, [tool]() { tool("KisToolSelectOutline"); });
+    QObject::connect(transform, &QAction::triggered, bar, [tool]() { tool("KisToolTransform"); });
+    QObject::connect(brush, &QAction::triggered, bar, [=]() {
+        const bool active = KoToolManager::instance()->activeToolId() == "KritaShape/KisToolBrush"
+            && !isSmudge() && !(named("erase_action") && named("erase_action")->isChecked());
+        tool("KritaShape/KisToolBrush");
+        setEraser(false);
+        leaveSmudge();
+        // Повторное нажатие открывает список кистей.
+        if (active && named("show_brush_presets")) named("show_brush_presets")->trigger();
+    });
+    QObject::connect(smudge, &QAction::triggered, bar, [=]() {
+        tool("KritaShape/KisToolBrush");
+        setEraser(false);
+        if (!isSmudge() && preset()) bar->setProperty("lastBrush", preset()->name());
+        choose(chistySmudgePreset());
+    });
+    QObject::connect(eraser, &QAction::triggered, bar, [=]() {
+        tool("KritaShape/KisToolBrush");
+        leaveSmudge();
+        setEraser(true);
+    });
+    QObject::connect(layers, &QAction::triggered, bar, [window]() {
+        QDockWidget *dock = window->dockWidget("KisLayerBox");
+        if (!dock) return;
+        if (dock->isVisible() && dock->isFloating()) {
+            dock->hide();
+            return;
+        }
+        dock->setFloating(true);
+        const QPoint corner = window->mapToGlobal(QPoint(window->width(), 0));
+        dock->setGeometry(corner.x() - 380, corner.y() + 60, 370, 480);
+        dock->show();
+        dock->raise();
+    });
+    QObject::connect(color, &QAction::triggered, bar, [named]() {
+        if (named("chooseForegroundColor")) named("chooseForegroundColor")->trigger();
+    });
+
+    // Подсветка выбранного и кружок текущего цвета.
+    QTimer *sync = new QTimer(bar);
+    QObject::connect(sync, &QTimer::timeout, bar, [=]() {
+        if (!bar->isVisible()) return;
+        const QString id = KoToolManager::instance()->activeToolId();
+        const bool painting = id == "KritaShape/KisToolBrush";
+        const bool erasing = named("erase_action") && named("erase_action")->isChecked();
+        select->setChecked(id == "KisToolSelectOutline");
+        transform->setChecked(id == "KisToolTransform");
+        eraser->setChecked(painting && erasing);
+        smudge->setChecked(painting && !erasing && isSmudge());
+        brush->setChecked(painting && !erasing && !isSmudge());
+        QDockWidget *dock = window->dockWidget("KisLayerBox");
+        layers->setChecked(dock && dock->isVisible());
+
+        QPixmap dot(56, 56);
+        dot.fill(Qt::transparent);
+        QPainter painter(&dot);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(Qt::white, 3));
+        painter.setBrush(viewManager->canvasResourceProvider()->fgColor().toQColor());
+        painter.drawEllipse(4, 4, 48, 48);
+        painter.end();
+        color->setIcon(QIcon(dot));
+    });
+    sync->start(250);
+
+    window->addToolBar(Qt::TopToolBarArea, bar);
+    // Полоса идёт во всю ширину, ползунки начинаются под ней.
+    window->setCorner(Qt::TopLeftCorner, Qt::TopDockWidgetArea);
+    bar->hide();
+
+    QObject::connect(canvasOnly, &QAction::toggled, bar, [window, bar](bool on) {
+        auto apply = [window, bar, on]() {
+            const auto toolbars = window->findChildren<QToolBar*>(QString(), Qt::FindDirectChildrenOnly);
+            for (QToolBar *other : toolbars) {
+                if (other == bar || other->objectName() == "chistyBrushSliders") continue;
+                if (on && !other->isHidden()) {
+                    other->setProperty("chistyHidden", true);
+                    other->hide();
+                } else if (!on && other->property("chistyHidden").toBool()) {
+                    other->setProperty("chistyHidden", false);
+                    other->show();
+                }
+            }
+            // Заголовок документа тоже прячем.
+            QMdiArea *area = window->findChild<QMdiArea*>();
+            if (area) {
+                for (QMdiSubWindow *sub : area->subWindowList()) {
+                    Qt::WindowFlags flags = sub->windowFlags();
+                    flags.setFlag(Qt::FramelessWindowHint, on);
+                    sub->setWindowFlags(flags);
+                    sub->showMaximized();
+                }
+            }
+            if (!on) {
+                QDockWidget *dock = window->dockWidget("KisLayerBox");
+                if (dock && dock->isFloating()) dock->setFloating(false);
+            }
+            bar->setVisible(on);
+        };
+        // Выключаем сразу, чтобы Krita не сохранила спрятанные панели.
+        if (on) QTimer::singleShot(0, bar, apply);
+        else apply();
+    });
+}
+#endif
+
+KisView* KisMainWindow::addViewAndNotifyLoadingCompleted(''')
+
+replace(ui, "        setupBrushSliders(this);\n", "        setupBrushSliders(this);\n        setupTopBar(this);\n")
+
+for header in ["QToolButton", "QMenu", "QDockWidget", "QPainter", "QMdiArea", "QMdiSubWindow",
+               "KoToolManager.h", "KisResourceModel.h", "KisResourceTypes.h", "KoColor.h", "kis_icon_utils.h", "brushengine/kis_paintop_preset.h"]:
+    if f'#include <{header}>' not in (root / ui).read_text(encoding="utf-8"):
+        replace(ui, '#include "KisMainWindow.h"', f'#include "KisMainWindow.h"\n#include <{header}>')
+
 print("Все правки применены")
