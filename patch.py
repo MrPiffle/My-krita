@@ -220,7 +220,38 @@ static void setupTopBar(KisMainWindow *window)
     QAction *eraser = button("draw-eraser", QString::fromUtf8("Ластик"));
     QAction *layers = button("paintLayer", QString::fromUtf8("Слои"));
     QAction *color = bar->addAction(QString::fromUtf8("Цвет"));
-    for (QAction *a : {select, transform, brush, smudge, eraser, layers}) a->setCheckable(true);
+
+    QAction *reference = bar->addAction(KisIconUtils::loadIcon("krita_tool_reference_images"),
+                                        QString::fromUtf8("Референсы"));
+    QAction *options = bar->addAction(QString::fromUtf8("Свойства"));
+    // Рядом с выделением и трансформацией, а не в правой группе.
+    bar->removeAction(reference);
+    bar->removeAction(options);
+    const QList<QAction*> order = bar->actions();
+    QAction *after = order.value(order.indexOf(transform) + 1);
+    bar->insertAction(after, reference);
+    bar->insertAction(after, options);
+    QToolButton *optionsButton = qobject_cast<QToolButton*>(bar->widgetForAction(options));
+    if (optionsButton) optionsButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    for (QAction *a : {select, transform, reference, options, brush, smudge, eraser, layers}) a->setCheckable(true);
+
+    // Плавающее окно свойств инструмента справа.
+    auto showOptions = [window, named](bool show) {
+        QDockWidget *dock = window->dockWidget("sharedtooldocker");
+        if (!dock) {
+            if (show && named("show_tool_options")) named("show_tool_options")->trigger();
+            return;
+        }
+        if (!show) {
+            dock->hide();
+            return;
+        }
+        dock->setFloating(true);
+        const QPoint corner = window->mapToGlobal(QPoint(window->width(), 0));
+        dock->setGeometry(corner.x() - 790, corner.y() + 60, 390, 520);
+        dock->show();
+        dock->raise();
+    };
 
     auto tool = [](const char *id) {
         KoToolManager::instance()->switchToolRequested(QString::fromLatin1(id));
@@ -244,6 +275,14 @@ static void setupTopBar(KisMainWindow *window)
 
     QObject::connect(select, &QAction::triggered, bar, [tool]() { tool("KisToolSelectOutline"); });
     QObject::connect(transform, &QAction::triggered, bar, [tool]() { tool("KisToolTransform"); });
+    QObject::connect(reference, &QAction::triggered, bar, [tool, showOptions]() {
+        tool("ToolReferenceImages");
+        showOptions(true);
+    });
+    QObject::connect(options, &QAction::triggered, bar, [window, showOptions]() {
+        QDockWidget *dock = window->dockWidget("sharedtooldocker");
+        showOptions(!(dock && dock->isVisible() && dock->isFloating()));
+    });
     QObject::connect(brush, &QAction::triggered, bar, [=]() {
         const bool active = KoToolManager::instance()->activeToolId() == "KritaShape/KisToolBrush"
             && !isSmudge() && !(named("erase_action") && named("erase_action")->isChecked());
@@ -295,6 +334,9 @@ static void setupTopBar(KisMainWindow *window)
         brush->setChecked(painting && !erasing && !isSmudge());
         QDockWidget *dock = window->dockWidget("KisLayerBox");
         layers->setChecked(dock && dock->isVisible());
+        reference->setChecked(id == "ToolReferenceImages");
+        QDockWidget *optionsDock = window->dockWidget("sharedtooldocker");
+        options->setChecked(optionsDock && optionsDock->isVisible());
 
         QPixmap dot(56, 56);
         dot.fill(Qt::transparent);
@@ -326,19 +368,30 @@ static void setupTopBar(KisMainWindow *window)
                     other->show();
                 }
             }
-            // Заголовок документа тоже прячем.
+            // Заголовок документа прячем: режим вкладок, а полосу вкладок убираем.
             QMdiArea *area = window->findChild<QMdiArea*>();
             if (area) {
-                for (QMdiSubWindow *sub : area->subWindowList()) {
-                    Qt::WindowFlags flags = sub->windowFlags();
-                    flags.setFlag(Qt::FramelessWindowHint, on);
-                    sub->setWindowFlags(flags);
-                    sub->showMaximized();
+                if (on) {
+                    area->setProperty("chistyViewMode", int(area->viewMode()));
+                    area->setViewMode(QMdiArea::TabbedView);
+                } else if (area->property("chistyViewMode").isValid()) {
+                    area->setViewMode(QMdiArea::ViewMode(area->property("chistyViewMode").toInt()));
                 }
+                QTabBar *tabs = area->findChild<QTabBar*>(QString(), Qt::FindDirectChildrenOnly);
+                if (tabs) {
+                    // Скрытые вкладки имеют нулевую высоту, и под них не остаётся пустой полосы.
+                    for (int i = 0; i < tabs->count(); ++i) tabs->setTabVisible(i, !on);
+                    tabs->setVisible(!on);
+                    QResizeEvent relayout(area->size(), area->size());
+                    QCoreApplication::sendEvent(area, &relayout);
+                }
+                if (area->currentSubWindow()) area->currentSubWindow()->showMaximized();
             }
             if (!on) {
-                QDockWidget *dock = window->dockWidget("KisLayerBox");
-                if (dock && dock->isFloating()) dock->setFloating(false);
+                for (const char *name : {"KisLayerBox", "sharedtooldocker"}) {
+                    QDockWidget *dock = window->dockWidget(name);
+                    if (dock && dock->isFloating()) dock->setFloating(false);
+                }
             }
             bar->setVisible(on);
         };
@@ -353,7 +406,7 @@ KisView* KisMainWindow::addViewAndNotifyLoadingCompleted(''')
 
 replace(ui, "        setupBrushSliders(this);\n", "        setupBrushSliders(this);\n        setupTopBar(this);\n")
 
-for header in ["QToolButton", "QMenu", "QDockWidget", "QPainter", "QMdiArea", "QMdiSubWindow",
+for header in ["QToolButton", "QMenu", "QDockWidget", "QPainter", "QMdiArea", "QMdiSubWindow", "QTabBar",
                "KoToolManager.h", "KisResourceModel.h", "KisResourceTypes.h", "KoColor.h", "kis_icon_utils.h", "brushengine/kis_paintop_preset.h"]:
     if f'#include <{header}>' not in (root / ui).read_text(encoding="utf-8"):
         replace(ui, '#include "KisMainWindow.h"', f'#include "KisMainWindow.h"\n#include <{header}>')
