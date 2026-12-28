@@ -156,7 +156,7 @@ replace(ui, '#include "KisMainWindow.h"', '#include "KisMainWindow.h"\n#include 
 replace(ui,
     "KisView* KisMainWindow::addViewAndNotifyLoadingCompleted(",
     r'''#ifdef Q_OS_ANDROID
-static QString chistySmudgePreset() { return QStringLiteral("k) Blender_Basic"); }
+static QString chistySmudgePreset() { return QStringLiteral("k)_Blender_Basic"); }
 
 static void setupTopBar(KisMainWindow *window)
 {
@@ -207,7 +207,7 @@ static void setupTopBar(KisMainWindow *window)
                 "mirror_canvas", "view_show_canvas_only"});
     menuButton("view-filter", QString::fromUtf8("Коррекция"),
                {"krita_filter_hsvadjustment", "krita_filter_levels", "krita_filter_perchannel",
-                "krita_filter_colorbalance", "krita_filter_blur", "krita_filter_sharpen"});
+                "krita_filter_colorbalance", "krita_filter_gaussian blur", "krita_filter_sharpen"});
     QAction *select = button("tool_outline_selection", QString::fromUtf8("Выделение"));
     QAction *transform = button("krita_tool_transform", QString::fromUtf8("Трансформация"));
 
